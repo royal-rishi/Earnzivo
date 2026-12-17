@@ -10,6 +10,34 @@ const { registerBotHandlers, explainChannelError } = require('./handlers');
 const LOCK_PATH = path.join(DATA_DIR, 'polling.lock');
 const LOCK_STALE_MS = 35000;
 
+// Local Muse adaptation: the bot token may be supplied through the
+// environment (a secure-vault surrogate) instead of the admin panel, and
+// outbound Telegram calls may need the environment's HTTPS proxy.
+function getBotToken() {
+  return (process.env.TELEGRAM_BOT_TOKEN || getSetting('bot_token', '')).trim();
+}
+
+function createBot(token) {
+  const proxy = process.env.https_proxy || process.env.HTTPS_PROXY || '';
+  if (proxy) {
+    try {
+      const { HttpsProxyAgent } = require('https-proxy-agent');
+      return new Telegraf(token, { telegram: { agent: new HttpsProxyAgent(proxy) } });
+    } catch (_) {
+      // Fall through to a direct connection.
+    }
+  }
+  return new Telegraf(token);
+}
+
+// Error messages from the HTTP layer can embed the request URL, which
+// contains the token. Strip it before storing or logging anything.
+function sanitizeError(message, token) {
+  let text = String(message || '');
+  if (token) text = text.split(token).join('<token>');
+  return text.replace(/bot[^/\s]+\//g, 'bot<token>/');
+}
+
 class BotManager {
   constructor() {
     this.bot = null;
@@ -32,7 +60,7 @@ class BotManager {
   }
 
   getStatus() {
-    const token = getSetting('bot_token', '');
+    const token = getBotToken();
     const username = this.botUsername || getSetting('bot_username', '');
     const enabled = getSetting('bot_enabled', 'true') === 'true';
     return {
@@ -140,7 +168,7 @@ class BotManager {
 
   async startIfConfigured() {
     this.clearRetryTimer();
-    const token = getSetting('bot_token', '').trim();
+    const token = getBotToken();
     if (!token) {
       await this.stop();
       this.status = 'not_connected';
@@ -154,9 +182,9 @@ class BotManager {
 
     await this.stop();
 
-    const bot = new Telegraf(token);
+    const bot = createBot(token);
     bot.catch((err) => {
-      this.lastError = err?.message || 'Bot runtime error';
+      this.lastError = sanitizeError(err?.message || 'Bot runtime error', token);
     });
 
     registerBotHandlers(bot, this);
@@ -198,7 +226,7 @@ class BotManager {
         bot.launch({ dropPendingUpdates: false }).catch((err) => {
           const code = err?.response?.error_code;
           this.status = 'error';
-          this.lastError = err?.response?.description || err?.message || 'Polling failed';
+          this.lastError = sanitizeError(err?.response?.description || err?.message || 'Polling failed', token);
           this.releasePollingLock();
           if (code !== 401) {
             this.scheduleRetry();
@@ -215,7 +243,7 @@ class BotManager {
       this.lastError =
         code === 401
           ? 'Invalid bot token (401 Unauthorized).'
-          : err?.response?.description || err?.message || 'Failed to connect to Telegram.';
+          : sanitizeError(err?.response?.description || err?.message || 'Failed to connect to Telegram.', token);
       this.releasePollingLock();
       if (code !== 401) {
         this.scheduleRetry();
@@ -243,13 +271,13 @@ class BotManager {
       await this.bot.handleUpdate(req.body);
       return res.status(200).send('OK');
     } catch (err) {
-      this.lastError = err?.message || 'Webhook update error';
+      this.lastError = sanitizeError(err?.message || 'Webhook update error', getBotToken());
       return res.status(200).send('OK');
     }
   }
 
   async testConnection({ tokenOverride = '', channelOverride = '' } = {}) {
-    const token = (tokenOverride || getSetting('bot_token', '')).trim();
+    const token = (tokenOverride || getBotToken()).trim();
     if (!token) {
       return {
         tokenOk: false,
@@ -259,7 +287,7 @@ class BotManager {
       };
     }
 
-    const tempBot = new Telegraf(token);
+    const tempBot = createBot(token);
     let me = null;
     try {
       me = await tempBot.telegram.getMe();

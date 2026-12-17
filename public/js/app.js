@@ -1486,7 +1486,7 @@
     }
   });
 
-  $('#logout-btn').addEventListener('click', async () => {
+  async function handleLogout() {
     try {
       await api('/api/auth/logout', { method: 'POST', body: {} });
     } catch (_) {
@@ -1494,7 +1494,11 @@
     }
     csrfToken = '';
     showLogin();
-  });
+  }
+
+  $('#logout-btn').addEventListener('click', handleLogout);
+  const mobileLogoutBtn = $('#logout-btn-mobile');
+  if (mobileLogoutBtn) mobileLogoutBtn.addEventListener('click', handleLogout);
 
   (async function boot() {
     try {
